@@ -572,6 +572,46 @@ class ControlUnitServiceTest {
     }
 
     @Test
+    fun `se la CU conferma un comando precedente il server impara come lo chiama`() {
+        /*
+         * Il guasto del 1 dicembre 2026. La CU dichiara «CFG_VER 2, ultimo comando applicato
+         * 202»: due numeri veri e sufficienti, perche' il 202 e' partito dal server e la sua
+         * configurazione e' fotografata. Il server attende 26 — il byte basso dei 3098 che ha
+         * contato — e prima di questa correzione il 2 lo cercava fra i resti del proprio
+         * contatore, trovando un'istantanea di mesi prima che citava sensori smontati: report
+         * scartato, misure buone perse.
+         *
+         * Non si adotta niente e non si finge che la configurazione sia arrivata: cambia solo
+         * che quell'epoca adesso ha un indirizzo.
+         */
+        val cu = ControlUnit().apply {
+            id = 42
+            devEui = 111L
+            deviceId = "cu-0001001"
+            configVersion = 3098
+            cmdSeq = 211
+        }
+        val istantanea = ConfigSnapshot(controlUnit = cu, cfgVersion = 3094, cmdSeq = 202)
+
+        every { cur.findByDevEui(111L) } returns cu
+        every { cur.save(any()) } answers { firstArg() }
+        every { configSnapshots.anchor(42L, 202, 2) } returns istantanea
+
+        service.onStatusUpdate(poll(configVersion = 2, appliedCmdSeq = 202))
+
+        verify(exactly = 1) { configSnapshots.anchor(42L, 202, 2) }
+        assertEquals(3098, cu.configVersion, "il server non adotta: il comando non e' arrivato")
+        verify(exactly = 0) { configSnapshots.take(any()) }
+
+        // E lo dice in chiaro: le misure si leggono, il disallineamento resta.
+        verify {
+            eventRepo.save(match<DeviceEvent> {
+                it.code == ServerEventCode.CONFIG_ANCHORED && it.severity == EventSeverity.INFO
+            })
+        }
+    }
+
+    @Test
     fun `senza CMD_SEQ nel poll non si adotta nessun numero`() {
         // Firmware precedente: il poll a nove byte non lo dichiara, e senza quel byte il
         // server puo' solo constatare il disallineamento.
@@ -915,6 +955,67 @@ class ControlUnitServiceTest {
         verify(exactly = 2) { kcu.sendDownlink("cu-0001001", any()) }
     }
 
+    @Test
+    fun `il server smette di rimandare la configurazione a chi non la riceve`() {
+        /*
+         * Il guasto del 1 dicembre 2026, dall'altro lato. La CU misurava e trasmetteva
+         * regolarmente ma non riceveva nulla — nemmeno i downlink MAC della rete, come diceva
+         * il bit «sincronizzazione del tempo scaduta» — e il comando applicato restava fermo al
+         * 202 mentre il server arrivava a CMD_SEQ 211 e CFG_VER 3098.
+         *
+         * Ogni reinvio costa due comandi e due CFG_VER che il dispositivo non vedra' mai, e
+         * allontana la condizione che permetterebbe al server di riallinearsi: il comando
+         * applicato uguale all'ultimo inviato. La domanda che ferma tutto ha una risposta
+         * esatta, non una stima: dall'ultimo tentativo la CU ha applicato qualcosa? Il comando
+         * applicato lo scrive il server e lo restituisce la CU, quindi e' una lettura.
+         */
+        val cu = cuConfigurabile().apply {
+            configVersion = 9
+            autoRestoreConfig = true
+            // La CU dichiara sempre lo stesso comando applicato: non riceve.
+            appliedCmdSeq = 202
+        }
+        cu.measurementUnits.flatMap { it.sensors }.forEachIndexed { i, s ->
+            s.id = (i + 1).toLong()
+            s.samplingF = 47.0
+        }
+
+        every { cur.findByDevEui(111L) } returns cu
+        every { cur.save(any()) } answers { firstArg() }
+        every { protocol.dictionary(any()) } returns null
+        every { ts.getDocument(any()) } returns null
+        every { ts.getTemplate(any()) } returns null
+        every { cur.bumpCmdSeq(any()) } returns 1
+        every { cur.readCmdSeq(any()) } returnsMany listOf(21, 22, 23, 24, 25, 26, 27, 28)
+        every { encoder.encodePeriods(any(), any(), any()) } returns
+                listOf(EncodedPayload(byteArrayOf(1), FPort.PERIODS))
+        every { encoder.encodeStatsAndThresholds(any(), any()) } returns
+                listOf(EncodedPayload(byteArrayOf(2), FPort.STATS))
+        every { kcu.sendDownlink(any(), any()) } returns Unit
+        every { configSnapshots.forWireVersion(42L, any()) } answers {
+            if (secondArg<Int>() == 7) null else snapshotConGliStessiSensori(cu)
+        }
+
+        // L'avviso si prende in carico ogni volta, quindi il limite dell'evento aperto non
+        // interferisce: quello che frena qui e' solo il comando applicato che non si muove.
+        repeat(4) { service.onMeasuresUpdate(reportConCfgVer(7)) }
+
+        // Tre tentativi da due comandi, e basta: il quarto non parte.
+        verify(exactly = 6) { kcu.sendDownlink("cu-0001001", any()) }
+        assertEquals(3, cu.configResendAttempts)
+        verify {
+            eventRepo.save(match<DeviceEvent> { it.code == ServerEventCode.CONFIG_UNDELIVERED })
+        }
+
+        // Il freno non e' un interruttore: appena un comando entra in opera davvero, il
+        // server ricomincia a lavorare come prima.
+        cu.appliedCmdSeq = 203
+        service.onMeasuresUpdate(reportConCfgVer(7))
+
+        verify(exactly = 8) { kcu.sendDownlink("cu-0001001", any()) }
+        assertEquals(1, cu.configResendAttempts, "il conteggio riparte dall'episodio nuovo")
+    }
+
     private fun reportConCfgVer(cfgVersion: Int) =
             CuMeasuresUpdate(
                     devEui = 111L,
@@ -1112,6 +1213,9 @@ class ControlUnitServiceTest {
         every { cur.save(any()) } answers { firstArg() }
         every { protocol.statusFlags(any()) } returns emptyList()
         every { eventRepo.save(any()) } answers { firstArg() }
+        // Del comando 3 il server non ha un'istantanea: non c'e' niente da ancorare, e
+        // l'unico evento in gioco e' il disallineamento.
+        every { configSnapshots.anchor(any(), any(), any()) } returns null
         every {
             eventRepo.findByControlUnit_IdAndOriginAndCodeAndAcknowledgedAtIsNull(
                     5L, EventOrigin.SERVER, ServerEventCode.CONFIG_NOT_APPLIED)

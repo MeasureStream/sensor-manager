@@ -63,16 +63,77 @@ class ConfigSnapshotService(
                 ConfigSnapshot(
                         controlUnit = cu,
                         cfgVersion = cu.configVersion,
+                        // Il comando con cui questa configurazione e' partita. Zero significa
+                        // «il server non ne ha mai spediti», non «comando 0»: resta null,
+                        // perche' un'istantanea senza comando non e' indirizzabile.
+                        cmdSeq = cu.cmdSeq.takeIf { it != 0 },
                         content = mapOf("slots" to slots),
                 )
-        logger.info("CU {}: istantanea della configurazione {} con {} slot",
-                cu.id, cu.configVersion, slots.size)
+        logger.info("CU {}: istantanea della configurazione {} (comando {}) con {} slot",
+                cu.id, cu.configVersion, cu.cmdSeq, slots.size)
         return snapshots.save(snapshot)
     }
 
-    /** L'istantanea che corrisponde al CFG_VER dichiarato da un report, se esiste. */
+    /**
+     * Impara con quale CFG_VER la CU chiama la configurazione del comando che dichiara
+     * applicato, e lo scrive sull'istantanea di quel comando.
+     *
+     * E' il passo che chiude il guasto del 1 dicembre 2026. La CU diceva «CFG_VER 2, comando
+     * applicato 202»: due informazioni vere e sufficienti, perche' il comando 202 e' uno dei
+     * nostri e la sua configurazione e' fotografata. Mancava solo la frase che le lega. Senza,
+     * il server cercava il 2 fra i resti del proprio contatore — arrivato a 3098 — e lo
+     * trovava in un'istantanea di mesi prima, che citava sensori smontati: report scartato,
+     * misure buone perse.
+     *
+     * Non ci sono invenzioni qui: ogni numero e' dichiarato da chi lo ha scritto. Se il
+     * comando non e' fra quelli fotografati, non si impara niente e resta il ripiego.
+     *
+     * @return l'istantanea ancorata, oppure null se quel comando non ne ha una.
+     */
+    @Transactional
+    fun anchor(controlUnitId: Long, appliedCmdSeq: Int, wireVersion: Int): ConfigSnapshot? {
+        val snapshot =
+                snapshots
+                        .findByControlUnit_IdAndCmdSeqOrderByCfgVersionDesc(controlUnitId, appliedCmdSeq)
+                        .firstOrNull()
+                        ?: run {
+                            logger.debug(
+                                    "CU {}: il comando {} dichiarato applicato non ha un'istantanea, niente da ancorare",
+                                    controlUnitId,
+                                    appliedCmdSeq,
+                            )
+                            return null
+                        }
+
+        if (snapshot.wireCfgVersion == wireVersion) return snapshot
+
+        val prima = snapshot.wireCfgVersion
+        snapshot.wireCfgVersion = wireVersion
+        snapshots.save(snapshot)
+        logger.info(
+                "CU {}: la configurazione {} (comando {}) e' il CFG_VER {} del dispositivo{}",
+                controlUnitId,
+                snapshot.cfgVersion,
+                appliedCmdSeq,
+                wireVersion,
+                prima?.let { ", che prima chiamava $it" } ?: "",
+        )
+        return snapshot
+    }
+
+    /**
+     * L'istantanea che corrisponde al CFG_VER dichiarato da un report, se esiste.
+     *
+     * Due strade, in quest'ordine, e l'ordine e' il punto: prima quello che il dispositivo ha
+     * **dichiarato** ([anchor]), poi quello che il server puo' soltanto **dedurre** dal
+     * proprio contatore. La deduzione vale finche' le due numerazioni camminano insieme; un
+     * riavvio del dispositivo le separa, e da quel momento e' una coincidenza di byte bassi.
+     */
     fun forWireVersion(controlUnitId: Long, wireVersion: Int): ConfigSnapshot? =
-            snapshots.findByWireVersion(controlUnitId, wireVersion.toLong()).firstOrNull()
+            snapshots
+                    .findByControlUnit_IdAndWireCfgVersionOrderByCfgVersionDesc(controlUnitId, wireVersion)
+                    .firstOrNull()
+                    ?: snapshots.findByWireVersion(controlUnitId, wireVersion.toLong()).firstOrNull()
 
     fun history(controlUnitId: Long): List<ConfigSnapshot> =
             snapshots.findTop20ByControlUnit_IdOrderByCfgVersionDesc(controlUnitId)

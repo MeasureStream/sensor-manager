@@ -152,6 +152,26 @@ class ControlUnit {
      */
     var appliedCmdSeq: Int? = null
 
+    /**
+     * Quanto valeva [appliedCmdSeq] quando il server ha rimandato la configurazione da solo.
+     *
+     * Serve a una domanda sola: **dall'ultimo tentativo, il dispositivo ha applicato
+     * qualcosa?** Se questo numero e' ancora uguale a [appliedCmdSeq], no — e insistere non
+     * cambia niente, perche' ogni tentativo aggiunge due comandi e due CFG_VER che la CU non
+     * vedra' mai, allontanando la condizione che permetterebbe al server di riallinearsi.
+     * Null finche' il ripristino automatico non ha mai provato.
+     */
+    var appliedCmdSeqAtResend: Int? = null
+
+    /**
+     * Quanti reinvii automatici di fila non hanno prodotto nessuna applicazione.
+     *
+     * Si azzera appena [appliedCmdSeq] si muove, cioe' appena un comando entra in opera.
+     * Oltre il tetto il server smette di provare e lo dice, invece di continuare a parlare a
+     * un dispositivo che non riceve.
+     */
+    var configResendAttempts: Int = 0
+
     /** STATUS_SEQ dell'ultimo comando 0x12 ricevuto, per lo stesso controllo di continuita'. */
     var lastStatusSeq: Int? = null
 

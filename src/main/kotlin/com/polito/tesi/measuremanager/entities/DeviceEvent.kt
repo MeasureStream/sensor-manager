@@ -44,6 +44,22 @@ object ServerEventCode {
 
     /** I conti tornano: il server ha adottato il CFG_VER del dispositivo. */
     const val CONFIG_REALIGNED = 4
+
+    /**
+     * Il server ha smesso di rimandare la configurazione: nessun comando entra in opera.
+     *
+     * E' il guasto in cui il dispositivo misura e trasmette regolarmente ma non riceve nulla.
+     * Non e' un rifiuto — quello la CU lo dichiarerebbe con il suo bit di stato — ed e' per
+     * questo che merita una riga sua: dice che il problema sta nel canale di discesa, e che
+     * dal server non c'e' altro da tentare.
+     */
+    const val CONFIG_UNDELIVERED = 5
+
+    /**
+     * Il server ha imparato con quale CFG_VER la CU chiama una configurazione che conosce:
+     * i report di quell'epoca si leggono invece di essere scartati.
+     */
+    const val CONFIG_ANCHORED = 6
 }
 
 /**

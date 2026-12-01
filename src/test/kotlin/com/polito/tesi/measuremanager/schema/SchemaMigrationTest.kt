@@ -58,9 +58,44 @@ class SchemaMigrationTest {
     }
 
     @Test
-    fun `le migrazioni arrivano alla V25 e lo schema valida le entita'`() {
+    fun `le migrazioni arrivano alla V26 e lo schema valida le entita'`() {
         val version = jdbc.queryForObject("select max(version::int) from flyway_schema_history where success", Int::class.java)
-        assertEquals(25, version)
+        assertEquals(26, version)
+    }
+
+    @Test
+    fun `l'istantanea di configurazione si indirizza con il numero del comando`() {
+        // CFG_VER ha due autori e dopo un riavvio del dispositivo le due numerazioni
+        // divergono; CMD_SEQ ne ha uno solo. Senza queste colonne un report prodotto con una
+        // configurazione che il server conosce resta illeggibile (V26).
+        val istantanea =
+                jdbc.queryForList(
+                        "select column_name from information_schema.columns where table_name = 'config_snapshot'",
+                        String::class.java,
+                )
+        listOf("cmd_seq", "wire_cfg_version").forEach {
+            assert(it in istantanea) { "manca config_snapshot.$it" }
+        }
+
+        val cu =
+                jdbc.queryForList(
+                        "select column_name from information_schema.columns where table_name = 'control_unit'",
+                        String::class.java,
+                )
+        listOf("applied_cmd_seq_at_resend", "config_resend_attempts").forEach {
+            assert(it in cu) { "manca control_unit.$it" }
+        }
+
+        // L'ancoraggio e la ricerca per comando passano da due indici: senza, la decodifica di
+        // ogni report scorrerebbe tutte le istantanee della CU.
+        val indici =
+                jdbc.queryForList(
+                        "select indexname from pg_indexes where tablename = 'config_snapshot'",
+                        String::class.java,
+                )
+        listOf("idx_config_snapshot_cmd_seq", "idx_config_snapshot_wire").forEach {
+            assert(it in indici) { "manca l'indice $it" }
+        }
     }
 
     @Test

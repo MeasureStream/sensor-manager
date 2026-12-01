@@ -81,6 +81,17 @@ private const val DEFAULT_POLLING_HOURS = 1
  */
 private const val SAMPLING_OFF = 0
 
+/**
+ * Quanti reinvii automatici di fila il server tenta prima di arrendersi.
+ *
+ * Tre e' un numero scelto, non misurato: copre il downlink perso per congestione o per una
+ * finestra di ricezione mancata, che e' il caso per cui il reinvio esiste, e non copre il
+ * dispositivo che non riceve affatto, dove ogni tentativo in piu' aggiunge soltanto due
+ * comandi e due CFG_VER che la CU non vedra' mai. Il contatore si azzera appena un comando
+ * entra in opera, quindi il tetto vale per episodio e non per la vita della CU.
+ */
+private const val MAX_REINVII_SENZA_RISPOSTA = 3
+
 @Service
 class ControlUnitServiceImpl(
         private val cur: ControlUnitRepository,
@@ -707,6 +718,8 @@ class ControlUnitServiceImpl(
     private fun resendConfiguration(cu: ControlUnit, motivo: String): Boolean {
         if (!cu.autoRestoreConfig) return false
 
+        if (!vaLaPenaRimandare(cu, motivo)) return false
+
         val plan = planner.plan(cu, SensorConfigCommandSetDTO())
         val attivi = plan.sensors.filter { it.target.sensor.samplingF.toInt() != SAMPLING_OFF }
         if (attivi.isEmpty()) return false
@@ -740,6 +753,12 @@ class ControlUnitServiceImpl(
         sendStatsCommand(cu, attivi)
         bumpConfigVersion(cu)
 
+        // Il segno di questo tentativo: quanto valeva il comando applicato quando l'abbiamo
+        // fatto. Al prossimo episodio basta confrontarlo per sapere se qualcosa si e' mosso.
+        cu.appliedCmdSeqAtResend = cu.appliedCmdSeq
+        cu.configResendAttempts += 1
+        cur.save(cu)
+
         log.info(
                 "CU {}: configurazione rimandata {} ({} sensori attivi), CFG_VER atteso {}",
                 cu.deviceId,
@@ -757,6 +776,64 @@ class ControlUnitServiceImpl(
                 severity = EventSeverity.INFO,
         )
         return true
+    }
+
+    /**
+     * Ha senso rimandare la configurazione, o il dispositivo non sta ascoltando?
+     *
+     * La domanda ha una risposta precisa e nessuna euristica: **dall'ultimo tentativo, la CU
+     * ha applicato qualcosa?** Il comando applicato e' un numero che scrive il server e
+     * restituisce la CU, quindi il confronto e' una lettura, non una stima. Se quel numero non
+     * si e' mosso, il tentativo precedente non e' arrivato, e il successivo partirebbe dallo
+     * stesso punto con le stesse probabilita'.
+     *
+     * Insistere non e' gratis, ed e' questo il motivo del freno: ogni reinvio alza CFG_VER di
+     * due e CMD_SEQ di due dalla parte del server, mentre il dispositivo resta dov'e'. La
+     * condizione che permetterebbe a [realign] di adottare il numero della CU — il comando
+     * applicato uguale all'ultimo inviato — si allontana a ogni tentativo. Nel guasto del 1
+     * dicembre 2026 il server era arrivato a CFG_VER 3098 e CMD_SEQ 211 parlando a una CU
+     * ferma al comando 202.
+     *
+     * Il tetto non spegne niente: il reinvio su richiesta dell'utente
+     * ([resendSensorConfig]) non passa da qui, e il contatore si azzera appena un comando
+     * entra in opera.
+     */
+    private fun vaLaPenaRimandare(cu: ControlUnit, motivo: String): Boolean {
+        // Mai provato: non c'e' niente da confrontare.
+        if (cu.configResendAttempts == 0) return true
+
+        // Qualcosa e' entrato in opera dall'ultimo tentativo: il canale consegna, e questo
+        // episodio e' nuovo. Si riparte da zero. Due null restano uguali fra loro, quindi una
+        // CU che non dichiara il comando applicato cade nel ramo giusto: il tetto.
+        if (cu.appliedCmdSeq != cu.appliedCmdSeqAtResend) {
+            cu.configResendAttempts = 0
+            cur.save(cu)
+            return true
+        }
+
+        if (cu.configResendAttempts < MAX_REINVII_SENZA_RISPOSTA) return true
+
+        val fermoA = cu.appliedCmdSeqAtResend?.toString() ?: "non dichiarato"
+        log.warn(
+                "CU {}: reinvio non eseguito {} — {} tentativi e il comando applicato e' sempre {}: alla CU non arrivano downlink",
+                cu.deviceId,
+                motivo,
+                cu.configResendAttempts,
+                fermoA,
+        )
+        serverEvents.record(
+                cu = cu,
+                origin = EventOrigin.SERVER,
+                code = ServerEventCode.CONFIG_UNDELIVERED,
+                description =
+                        "Il server ha smesso di rimandare la configurazione: ${cu.configResendAttempts} " +
+                                "tentativi e il dispositivo dichiara sempre il comando $fermoA come ultimo " +
+                                "applicato. La CU misura e trasmette, ma non riceve: il problema sta nel canale " +
+                                "di discesa (finestre di ricezione, parametri RX2, copertura del gateway), non " +
+                                "nella configurazione. Le misure continuano ad arrivare e si leggono con la " +
+                                "configurazione in opera.",
+        )
+        return false
     }
 
     /**
@@ -780,6 +857,7 @@ class ControlUnitServiceImpl(
             reported: Int,
             expected: Int,
             appliedCmdSeq: Int?,
+            letturaSalvaConCfgVersion: Long? = null,
     ) {
         serverEvents.record(
                 cu = cu,
@@ -788,7 +866,12 @@ class ControlUnitServiceImpl(
                 description =
                         "Configurazione non applicata: la CU dichiara CFG_VER $reported, il server attende " +
                                 "$expected (comando applicato ${appliedCmdSeq ?: "non dichiarato"} contro " +
-                                "${cu.cmdSeq} inviato)",
+                                "${cu.cmdSeq} inviato)" +
+                                (letturaSalvaConCfgVersion?.let {
+                                    ". Le misure non si perdono: i report si leggono con l'istantanea della " +
+                                            "configurazione $it."
+                                }
+                                        ?: ""),
         )
                 ?: return
 
@@ -1352,7 +1435,13 @@ class ControlUnitServiceImpl(
          * apre l'episodio, e se il ripristino automatico e' acceso lo chiude da solo.
          */
         if (dto.configVersion != expectedConfigVersion) {
-            onConfigDivergence(c, dto.configVersion, expectedConfigVersion, c.appliedCmdSeq)
+            onConfigDivergence(
+                    c,
+                    dto.configVersion,
+                    expectedConfigVersion,
+                    c.appliedCmdSeq,
+                    snapshot?.cfgVersion,
+            )
         }
 
         if (dto.configVersion != expectedConfigVersion && snapshot == null) {
@@ -1653,6 +1742,9 @@ class ControlUnitServiceImpl(
             cu.configVersion += (reported - expected) and 0xFF
             cur.save(cu)
             snapshots.take(cu)
+            // E si scrive subito con quale numero la CU la chiama: il byte basso coincide
+            // adesso, ma coincide perche' il server si e' spostato, non per costruzione.
+            snapshots.anchor(cu.id, appliedCmdSeq, reported)
             // I conti tornano: se era aperto un avviso «comando non applicato», si chiude da
             // solo. Un avviso che resta quando non vale piu' insegna a ignorare gli avvisi.
             serverEvents.close(cu, EventOrigin.SERVER, ServerEventCode.CONFIG_NOT_APPLIED)
@@ -1666,6 +1758,11 @@ class ControlUnitServiceImpl(
             cu.configMismatchCount = 0
             cu.lastConfigMismatchAt = null
             cu.lastReportedConfigVersion = null
+            // Un comando e' entrato in opera: il canale di discesa consegna, e il conteggio
+            // dei tentativi a vuoto non ha piu' niente da dire.
+            cu.configResendAttempts = 0
+            cu.appliedCmdSeqAtResend = null
+            serverEvents.close(cu, EventOrigin.SERVER, ServerEventCode.CONFIG_UNDELIVERED)
             cur.save(cu)
 
             // Un riallineamento e' un fatto, non un problema: si registra come gli altri, ma
@@ -1699,10 +1796,36 @@ class ControlUnitServiceImpl(
                 cu.cmdSeq,
         )
 
+        /*
+         * Il comando in opera non e' l'ultimo inviato, ma la CU dice **quale** e': se e' uno
+         * dei nostri, la sua configurazione e' fotografata, e manca solo la frase che lega i
+         * due numeri. Scriverla e' tutto quello che serve perche' i report di quell'epoca
+         * tornino leggibili — e il 1 dicembre 2026 era esattamente questo il caso: «CFG_VER 2,
+         * comando applicato 202», con il comando 202 spedito dal server e la sua istantanea in
+         * archivio, mentre i report morivano perche' il 2 veniva cercato fra i resti di un
+         * contatore arrivato a 3098.
+         *
+         * Non e' un ripristino e non pretende di risolvere il guasto: la configurazione resta
+         * quella vecchia e l'avviso resta aperto. Cambia solo che le misure non si buttano.
+         */
+        val ancorata = appliedCmdSeq?.let { snapshots.anchor(cu.id, it, reported) }
+        if (ancorata != null) {
+            serverEvents.record(
+                    cu = cu,
+                    origin = EventOrigin.SERVER,
+                    code = ServerEventCode.CONFIG_ANCHORED,
+                    description =
+                            "La CU misura con la configurazione del comando $appliedCmdSeq, che il server " +
+                                    "conserva (CFG_VER ${ancorata.cfgVersion}) e che il dispositivo chiama " +
+                                    "$reported: i suoi report si leggono con quella mappa invece di essere scartati.",
+                    severity = EventSeverity.INFO,
+            )
+        }
+
         // Finora questo disallineamento viveva solo come confronto fra due numeri: vero
         // adesso, senza storia, e invisibile nella scheda degli eventi. Diventa una riga, una
         // sola finche' resta aperta, e puo' far scattare il ripristino.
-        onConfigDivergence(cu, reported, expected, appliedCmdSeq)
+        onConfigDivergence(cu, reported, expected, appliedCmdSeq, ancorata?.cfgVersion)
     }
 
     /**

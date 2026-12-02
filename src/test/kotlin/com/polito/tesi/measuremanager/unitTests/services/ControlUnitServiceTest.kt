@@ -612,6 +612,39 @@ class ControlUnitServiceTest {
     }
 
     @Test
+    fun `se il nodo dichiara di aver rifiutato, l'evento non dice che non e' arrivata`() {
+        /*
+         * «Non applicata» e «rifiutata» mandano a cercare il guasto in due posti diversi, e la
+         * CU sa quale delle due e'. Il 2 dicembre 2026 la cu-0001001 applicava ogni 0x21 e
+         * respingeva ogni 0x23 — comando applicato fermo ai pari, bit `config_rejected` che si
+         * spegneva e si riaccendeva a ogni giro — mentre l'evento diceva sempre «non
+         * applicata».
+         */
+        val cu = ControlUnit().apply {
+            id = 42
+            devEui = 111L
+            deviceId = "cu-0001001"
+            configVersion = 3106
+            cmdSeq = 219
+        }
+
+        every { cur.findByDevEui(111L) } returns cu
+        every { cur.save(any()) } answers { firstArg() }
+        every { configSnapshots.anchor(any(), any(), any()) } returns null
+        // Il bit si chiede per nome al dizionario: la prova non sa dove sta.
+        every { protocol.cuStatusHas(2560, "config_rejected") } returns true
+
+        service.onStatusUpdate(poll(configVersion = 5, appliedCmdSeq = 218, statusRaw = 2560))
+
+        verify {
+            eventRepo.save(match<DeviceEvent> {
+                it.code == ServerEventCode.CONFIG_NOT_APPLIED &&
+                        it.description?.startsWith("Rifiutata dal nodo: la CU dichiara CFG_VER 5") == true
+            })
+        }
+    }
+
+    @Test
     fun `senza CMD_SEQ nel poll non si adotta nessun numero`() {
         // Firmware precedente: il poll a nove byte non lo dichiara, e senza quel byte il
         // server puo' solo constatare il disallineamento.

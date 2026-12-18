@@ -92,6 +92,13 @@ private const val SAMPLING_OFF = 0
  */
 private const val MAX_REINVII_SENZA_RISPOSTA = 3
 
+/**
+ * Il significato del bit con cui la CU dichiara di aver respinto l'ultima configurazione.
+ *
+ * E' il nome, non la posizione: dove sta quel bit lo sa il dizionario di protocollo.
+ */
+private const val CONFIG_REJECTED = "config_rejected"
+
 @Service
 class ControlUnitServiceImpl(
         private val cur: ControlUnitRepository,
@@ -859,12 +866,22 @@ class ControlUnitServiceImpl(
             appliedCmdSeq: Int?,
             letturaSalvaConCfgVersion: Long? = null,
     ) {
+        /*
+         * «Non applicata» e «rifiutata» non sono la stessa cosa, e la CU sa quale delle due e':
+         * il bit `config_rejected` dice che il comando e' arrivato e il nodo l'ha respinto. Il
+         * 2 dicembre 2026 la cu-0001001 applicava ogni 0x21 e rifiutava ogni 0x23, e l'evento
+         * diceva comunque «non applicata», che mandava a cercare il guasto nel posto sbagliato.
+         * Il bit si chiede per nome: dov'e' lo sa il dizionario.
+         */
+        val rifiutata = protocolService.cuStatusHas(cu.statusWord, CONFIG_REJECTED)
+
         serverEvents.record(
                 cu = cu,
                 origin = EventOrigin.SERVER,
                 code = ServerEventCode.CONFIG_NOT_APPLIED,
                 description =
-                        "Configurazione non applicata: la CU dichiara CFG_VER $reported, il server attende " +
+                        (if (rifiutata) "Rifiutata dal nodo" else "Configurazione non applicata") +
+                                ": la CU dichiara CFG_VER $reported, il server attende " +
                                 "$expected (comando applicato ${appliedCmdSeq ?: "non dichiarato"} contro " +
                                 "${cu.cmdSeq} inviato)" +
                                 (letturaSalvaConCfgVersion?.let {
